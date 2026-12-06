@@ -122,7 +122,8 @@ static char g_status3[300] = "sound: idle";
 static std::atomic<bool> g_golda{false};
 static char g_statusG[300] = "golda: off";
 static std::atomic<unsigned> g_ctrGUI{0}, g_ctrFixed{0};   // heartbeat counters (to see if the main thread is alive)
-static void GoldaToggle();
+static void GoldaAdd();
+static std::atomic<bool> g_goldaGuiReady{false}, g_goldaGuiHidden{false};
 static char *g_st = g_status;                        // which line STATUS() currently writes to
 #define STATUS(...) do { snprintf(g_st, 300, __VA_ARGS__); LOG("%s", g_st); } while (0)
 
@@ -791,16 +792,12 @@ static void DrawMenu() {
     if (GUI_Button(Rect{55, 171, 270, 40}, Str("Granny skin"), nullptr))
         ApplyGrannySkin();
 
-    if (GUI_Button(Rect{55, 217, 270, 40}, Str(g_golda ? "Golda mode: ON (tap = off)" : "Golda mode: OFF (tap = on)"), nullptr))
-        GoldaToggle();
-
-    if (GUI_Button(Rect{55, 263, 270, 40}, Str("Close"), nullptr))
+    if (GUI_Button(Rect{55, 217, 270, 40}, Str("Close"), nullptr))
         g_showMenu = false;                           // reappears next time the teddy is placed
 
-    GUI_Label(Rect{55, 308, 270, 45}, Str(g_status), nullptr);     // image status (word-wrapped)
-    GUI_Label(Rect{55, 355, 270, 45}, Str(g_status2), nullptr);    // skin status
-    GUI_Label(Rect{55, 402, 270, 45}, Str(g_status3), nullptr);    // sound status
-    GUI_Label(Rect{55, 449, 270, 45}, Str(g_statusG), nullptr);    // golda status
+    GUI_Label(Rect{55, 265, 270, 70}, Str(g_status), nullptr);     // image status (word-wrapped)
+    GUI_Label(Rect{55, 340, 270, 70}, Str(g_status2), nullptr);    // skin status
+    GUI_Label(Rect{55, 415, 270, 90}, Str(g_status3), nullptr);    // sound status
 
     Matrix4x4 id{}; id.m[0] = id.m[5] = id.m[10] = id.m[15] = 1.0f;
     GUI_set_matrix(id, nullptr);                      // restore so the game's own GUI isn't scaled
@@ -862,28 +859,127 @@ static void DrawFinal() {
     }
 }
 
+static void DrawGoldaPanel() {                       // top-right panel, appears ~30 s after start
+    float s = Screen_height(nullptr) / 540.0f;
+    float vw = ScreenWidth() / s;
+    Matrix4x4 sc{}; sc.m[0] = sc.m[5] = sc.m[10] = s; sc.m[15] = 1.0f;
+    GUI_set_matrix(sc, nullptr);
+    float bw = 290, bh = 200, bx = vw - bw - 20, by = 20;
+    GUI_Box(Rect{bx, by, bw, bh}, Str("Golda"), nullptr);
+    if (GUI_Button(Rect{bx + 15, by + 30, bw - 30, 45}, Str("Add Golda gamemode"), nullptr))
+        GoldaAdd();
+    GUI_Label(Rect{bx + 15, by + 82, bw - 30, 80}, Str(g_statusG), nullptr);
+    if (GUI_Button(Rect{bx + 15, by + 152, bw - 30, 36}, Str("Hide"), nullptr))
+        g_goldaGuiHidden = true;
+    Matrix4x4 id{}; id.m[0] = id.m[5] = id.m[10] = id.m[15] = 1.0f;
+    GUI_set_matrix(id, nullptr);
+}
+
 static void (*orig_FPS_OnGUI)(void *, const void *) = nullptr;
 static void hook_FPS_OnGUI(void *self, const void *mi) {
     if (g_ctrGUI++ == 0) LOG("OnGUI hook: first call");
     if (g_yes)         { DrawFinal();  return; }      // final screen stays forever
     if (g_prompt)      { DrawPrompt(); return; }      // question while the game is frozen
     if (g_showMenu)      DrawMenu();                  // we are inside an OnGUI call here
+    if (g_goldaGuiReady && !g_goldaGuiHidden) DrawGoldaPanel();
     // orig_FPS_OnGUI intentionally NOT called -> FPS counter is hidden
 }
 
 // ============================================================================
-// GOLDA MODE (button version)
-//   * A "Golda mode" button in the mod menu switches it ON/OFF.
-//   * While ON, every EnemyAIGranny.FixedUpdate multiplies Granny's speed fields by GOLDA_MULT.
-//     It re-bases if the game overwrites a value, so the multiplier never compounds.
-//   * Turning it OFF puts the original speeds back.
-//   * NOTHING is hooked at startup: the FixedUpdate hook is installed the first time you press the button.
+// GOLDA MODE
+//   * ~30 s after the game starts a small panel "Golda" appears (top-right) with a button
+//     "Add Golda gamemode".
+//   * Pressing it (runs on the main thread, inside OnGUI): installs the hooks it needs, finds the
+//     difficulty Dropdown (the one that has a "Hard" option) and adds a "Golda" option.
+//   * Choosing "Golda" tells the game "Hard" (Hard's normal logic runs) but keeps "Golda" shown,
+//     and every EnemyAIGranny.FixedUpdate then multiplies Granny's speed fields by GOLDA_MULT.
+//     Choosing another difficulty puts the original speeds back.
+//   * NOTHING about Golda is hooked at startup.
 // ============================================================================
+constexpr uintptr_t RVA_DD_set_value   = 0x2B6558C;   // Dropdown.set_value(int)
+constexpr uintptr_t RVA_DD_get_options = 0x2B647E4;   // Dropdown.get_options() -> List<OptionData>
+constexpr uintptr_t RVA_DD_SetNoNotify = 0x2B656C8;   // Dropdown.SetValueWithoutNotify(int)
+constexpr uintptr_t RVA_DD_Refresh     = 0x2B64804;   // Dropdown.RefreshShownValue()
+constexpr uintptr_t RVA_OD_get_text    = 0x2B68458;   // OptionData.get_text()
+constexpr uintptr_t RVA_OD_ctor_str    = 0x2B65E70;   // OptionData..ctor(string)
 constexpr uintptr_t RVA_Granny_FixedUpdate = 0x14549E4; // EnemyAIGranny.FixedUpdate()
-static const float GOLDA_MULT = 2.0f;
+constexpr uintptr_t RVA_EventSystem_Update = 0x2D5E590; // EventSystem.Update(): runs every frame on the main thread
 
+static const char *GOLDA_NAME = "Golda";
+static const float GOLDA_MULT = 2.0f;                  // 2x Hard mode speed
+static int GOLDA_DELAY_S = 30;                         // panel appears this many seconds after start
+
+static void *(*dd_get_options)(void *, const void *)       = nullptr;
+static void  (*dd_set_nonotify)(void *, int, const void *) = nullptr;
+static void  (*dd_refresh)(void *, const void *)           = nullptr;
+static void *(*od_get_text)(void *, const void *)          = nullptr;
+static void  (*od_ctor_str)(void *, void *, const void *)  = nullptr;
+
+static void *(*il2cpp_object_get_class)(void *)                          = nullptr;
 static int   (*il2cpp_field_get_offset)(void *)                          = nullptr;
 static void *(*il2cpp_class_get_field_from_name)(void *, const char *)   = nullptr;
+
+// ---- List<T> / array helpers (il2cpp, 64-bit): List._items @0x10, _size @0x18; array items @0x20
+static void *ListAt(void *list, int i) {
+    void *arr = *(void **)((char *)list + 0x10);
+    return arr ? ((void **)((char *)arr + 0x20))[i] : nullptr;
+}
+static int ListSize(void *list) { return list ? *(int *)((char *)list + 0x18) : 0; }
+
+static std::string Lower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)tolower(c); });
+    return s;
+}
+static std::string OptText(void *opt) { return opt ? Lower(il2cppToStd(od_get_text(opt, nullptr))) : std::string(); }
+
+// finds "Hard" and "Golda" indexes; returns false if this is not the difficulty dropdown
+static bool ScanDropdown(void *dd, int &hard, int &golda) {
+    hard = golda = -1;
+    void *list = dd_get_options(dd, nullptr);
+    int n = ListSize(list);
+    if (!list || n <= 0 || n > 64) return false;
+    for (int i = 0; i < n; i++) {
+        std::string t = OptText(ListAt(list, i));
+        if (t == Lower(GOLDA_NAME)) golda = i;
+        else if (hard < 0 && t.find("hard") != std::string::npos && t.find("extreme") == std::string::npos) hard = i;
+    }
+    return hard >= 0;
+}
+
+// returns 1 = option added, 0 = nothing to do (not difficulty list / already there), -1 = error
+static int EnsureGolda(void *dd) {
+    if (!dd) return 0;
+    int hard, golda;
+    if (!ScanDropdown(dd, hard, golda) || golda >= 0) return 0;
+    void *list = dd_get_options(dd, nullptr);
+    void *first = ListAt(list, 0);
+    void *odK = first ? il2cpp_object_get_class(first) : nullptr;      // OptionData class
+    void *listK = il2cpp_object_get_class(list);                       // List<OptionData> class
+    void *addMI = listK ? il2cpp_class_get_method_from_name(listK, "Add", 1) : nullptr;
+    if (!odK || !addMI) { LOG("Golda: cannot find OptionData/List.Add"); return -1; }
+    void *opt = il2cpp_object_new(odK);
+    od_ctor_str(opt, Str(GOLDA_NAME), nullptr);
+    ((void (*)(void *, void *, const void *))(*(void **)addMI))(list, opt, addMI);
+    dd_refresh(dd, nullptr);
+    LOG("Golda option added (total %d)", ListSize(list));
+    return 1;
+}
+
+static void (*orig_DD_set_value)(void *, int, const void *) = nullptr;
+static void hook_DD_set_value(void *self, int v, const void *mi) {
+    int hard, golda;
+    if (self && ScanDropdown(self, hard, golda)) {
+        if (golda >= 0 && v == golda) {
+            g_golda = true;
+            LOG("Golda selected -> game gets Hard (%d)", hard);
+            orig_DD_set_value(self, hard, mi);          // game's callback sees "Hard"
+            dd_set_nonotify(self, golda, nullptr);      // but the dropdown keeps showing "Golda"
+            return;
+        }
+        g_golda = false;
+    }
+    orig_DD_set_value(self, v, mi);
+}
 
 // ---- Granny speed scaling
 static const char *SPEED_FIELDS[6] = {"walkSpeed", "walkAnimSpeed", "grannysFollowSpeed",
@@ -944,21 +1040,74 @@ static bool SafeHook(const char *name, uintptr_t addr, void *repl, void **orig) 
     return r == 0 && orig && *orig;
 }
 
-static bool g_goldaHooked = false, g_goldaHookFailed = false;
+static bool g_goldaHooked = false;
 
-static void GoldaToggle() {
+static void GoldaAdd() {                                           // called from OnGUI (main thread) when the button is pressed
     g_st = g_statusG;
-    if (!g_goldaHooked && !g_goldaHookFailed) {                      // first press: install the hook now (main thread, game is running)
-        if (!il2cpp_class_get_field_from_name || !il2cpp_field_get_offset) {
-            g_goldaHookFailed = true; STATUS("golda FAIL: il2cpp field exports missing"); return;
-        }
-        if (SafeHook("Granny.FixedUpdate", g_il2cppBase + RVA_Granny_FixedUpdate, (void *)hook_Granny_FixedUpdate, (void **)&orig_Granny_FixedUpdate))
-            g_goldaHooked = true;
-        else { g_goldaHookFailed = true; STATUS("golda FAIL: hook not installed (see teddymod_log.txt)"); return; }
+    if (!il2cpp_object_get_class || !il2cpp_class_get_method_from_name || !il2cpp_object_new || !il2cpp_string_new ||
+        !il2cpp_class_get_field_from_name || !il2cpp_field_get_offset) {
+        STATUS("golda FAIL: il2cpp exports missing"); return;
     }
-    if (g_goldaHookFailed) { STATUS("golda FAIL: hook not installed"); return; }
-    g_golda = !g_golda;
-    STATUS(g_golda ? "golda ON: Granny speed x%.0f (hook calls so far: %u)" : "golda OFF", (double)GOLDA_MULT, (unsigned)g_ctrFixed);
+    if (!g_goldaHooked) {
+        dd_get_options  = (decltype(dd_get_options))(g_il2cppBase + RVA_DD_get_options);
+        dd_set_nonotify = (decltype(dd_set_nonotify))(g_il2cppBase + RVA_DD_SetNoNotify);
+        dd_refresh      = (decltype(dd_refresh))(g_il2cppBase + RVA_DD_Refresh);
+        od_get_text     = (decltype(od_get_text))(g_il2cppBase + RVA_OD_get_text);
+        od_ctor_str     = (decltype(od_ctor_str))(g_il2cppBase + RVA_OD_ctor_str);
+        bool a = SafeHook("Dropdown.set_value", g_il2cppBase + RVA_DD_set_value, (void *)hook_DD_set_value, (void **)&orig_DD_set_value);
+        if (!a) { STATUS("golda FAIL: Dropdown hook (see teddymod_log.txt)"); return; }
+        bool b = SafeHook("Granny.FixedUpdate", g_il2cppBase + RVA_Granny_FixedUpdate, (void *)hook_Granny_FixedUpdate, (void **)&orig_Granny_FixedUpdate);
+        if (!b) LOG("Golda: Granny hook failed - option will be added but speed will not change");
+        g_goldaHooked = true;
+    }
+    void *arr = FindAllOfType("UnityEngine.UI", "UnityEngine.UI", "Dropdown");
+    if (!arr) { STATUS("golda FAIL: cannot list Dropdowns"); return; }
+    uintptr_t n = *(uintptr_t *)((char *)arr + 0x18);
+    void **items = (void **)((char *)arr + 0x20);
+    if (n > 5000) { STATUS("golda FAIL: bad dropdown array (%lu)", (unsigned long)n); return; }
+    int added = 0, errs = 0;
+    for (uintptr_t i = 0; i < n; i++) {
+        int r = EnsureGolda(items[i]);
+        if (r > 0) added++; else if (r < 0) errs++;
+    }
+    if (added > 0)      STATUS("golda OK: option added to %d dropdown(s). Pick 'Golda' in difficulty.", added);
+    else if (errs > 0)  STATUS("golda FAIL: errors, see teddymod_log.txt");
+    else                STATUS("golda: nothing to add (already added, or no difficulty dropdown with 'Hard' in this scene - open the menu that has it and press again)");
+}
+
+// Main-thread entry for the panel: EventSystem.Update runs every frame. When the panel is due, create a persistent
+// GameObject with the game's own FPSDisplay component, so the (hooked) FPSDisplay.OnGUI runs and draws our panel.
+static void (*orig_ES_Update)(void *, const void *) = nullptr;
+static void hook_ES_Update(void *self, const void *mi) {
+    if (orig_ES_Update) orig_ES_Update(self, mi);
+    static bool tried = false;
+    if (g_hostAdded || tried || !g_goldaGuiReady) return;
+    tried = true;                                                  // only try once (so a failure does not spam the log)
+    void *goK = nullptr;
+    if (void *core = ImageOf("UnityEngine.CoreModule")) goK = il2cpp_class_from_name(core, "UnityEngine", "GameObject");
+    void *ctorMI = nullptr;
+    void *ctor = MethodOf("UnityEngine.CoreModule", "UnityEngine", "GameObject", ".ctor", 0, &ctorMI);
+    void *img = ImageOf("Assembly-CSharp");
+    void *fk = img ? il2cpp_class_from_name(img, "", "FPSDisplay") : nullptr;
+    if (!goK || !ctor || !fk) { LOG("Golda panel: GameObject/FPSDisplay not found"); return; }
+    void *go = il2cpp_object_new(goK);
+    ((void (*)(void *, const void *))ctor)(go, ctorMI);
+    if (il2cpp_gchandle_new) il2cpp_gchandle_new(go, false);
+    void *dMI = nullptr;
+    void *dont = MethodOf("UnityEngine.CoreModule", "UnityEngine", "Object", "DontDestroyOnLoad", 1, &dMI);
+    if (dont) ((void (*)(void *, const void *))dont)(go, dMI);
+    AddComponent(go, il2cpp_type_get_object(il2cpp_class_get_type(fk)), nullptr);
+    g_hostAdded = true;
+    LOG("Golda panel: host object created");
+}
+
+static void *late_thread(void *) {
+    sleep(GOLDA_DELAY_S);
+    LOG("Golda: %d s passed, installing EventSystem tick hook", GOLDA_DELAY_S);
+    if (!SafeHook("EventSystem.Update", g_il2cppBase + RVA_EventSystem_Update, (void *)hook_ES_Update, (void **)&orig_ES_Update))
+        LOG("Golda: tick hook failed - panel will only show after the teddy is placed");
+    g_goldaGuiReady = true;                                        // panel is shown by FPSDisplay.OnGUI from now on
+    return nullptr;
 }
 
 // heartbeat: every 5 s write counters to the log. If the numbers stop growing, the game's main thread is frozen.
@@ -988,7 +1137,7 @@ static void *init_thread(void *) {
     RES(il2cpp_string_new);
     RES(il2cpp_object_new); RES(il2cpp_class_get_method_from_name); RES(il2cpp_get_corlib);
     RES(il2cpp_array_new); RES(il2cpp_gchandle_new);
-    RES(il2cpp_class_get_field_from_name); RES(il2cpp_field_get_offset);
+    RES(il2cpp_class_get_field_from_name); RES(il2cpp_field_get_offset); RES(il2cpp_object_get_class);
 #undef RES
     if (!il2cpp_string_new || !il2cpp_class_from_name)
         LOG("il2cpp exports missing (stripped?) - need another way to make strings/find FPSDisplay");
@@ -1009,8 +1158,8 @@ static void *init_thread(void *) {
     DobbyHook((void *)(base + RVA_OnTriggerEnter), (void *)hook_OnTriggerEnter, (void **)&orig_OnTriggerEnter);
     DobbyHook((void *)(base + RVA_FPS_OnGUI),      (void *)hook_FPS_OnGUI,      (void **)&orig_FPS_OnGUI);
     DobbyHook((void *)(base + RVA_Playercaught),   (void *)hook_Playercaught,   (void **)&orig_Playercaught);
-    LOG("hooks installed (Golda hook is installed on first button press)");
-    pthread_t hb; pthread_create(&hb, nullptr, heartbeat_thread, nullptr);
+    LOG("hooks installed (Golda panel appears in %d s)", GOLDA_DELAY_S);
+    pthread_t hb, lt; pthread_create(&hb, nullptr, heartbeat_thread, nullptr); pthread_create(&lt, nullptr, late_thread, nullptr);
     return nullptr;
 }
 
